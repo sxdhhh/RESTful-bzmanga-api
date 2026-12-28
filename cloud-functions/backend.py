@@ -23,14 +23,24 @@
 #
 # 只用 Flask + requests，确保在 App 内置 Python 里可直接 `from backend import app` 启动。
 
+import io
 import os
 import re
+import struct
 import threading
 import time
 from urllib.parse import quote, unquote
 
 import requests
 from flask import Flask, Response, jsonify, request
+
+# 2026-12-26：正文图片要按 bandcomic 手表协议支持 ifLVGL/width/quality/ifPNG。
+# 原来直接返回上游字节（bzmanga 的 CDN 实际是 WebP，扩展名还叫 .jpg），
+# 手表固件解不了 WebP → 阅读页 "本页图片格式与当前手表不相容"（localImageInvalid）。
+try:
+    from PIL import Image
+except Exception:  # pragma: no cover
+    Image = None
 
 app = Flask(__name__)
 app.debug = False
@@ -39,7 +49,7 @@ try:
 except Exception:
     pass
 
-UPSTREAM = os.environ.get("BZM_HOST", "https://cn.bzmanga.com").rstrip("/")
+UPSTREAM = os.environ.get("BZM_HOST", "").rstrip("/") or "https://cn.bzmanga.com"
 APP_NAME = "BZManga"
 SOURCE_NAME = "包子漫画"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -121,6 +131,172 @@ def upstream_get(url, params=None, referer=None, binary=False):
         raise ServiceError(502, "上游请求失败: %s" % e)
 
 
+# ------------------------------------------------------ 动态域名 / 图片主机解析（2026-12-28）
+#
+# 包子漫画的上游域名和图片 CDN 会换：
+#   2026-12-28 实测 s1/s2.bzcdn.net 的 TLS 握手被直接切断（SSL_ERROR_SYSCALL）
+#   → 章节图全 502；而 static-tw.baozimh.com 对**同样的 /scomic/ 路径**仍然 200。
+#   页面 www.baozimh.com 也已 302 到 cn.bzmgcn.com（该站有 gatekeeper 挑战，纯 API 请求 403）。
+#
+# 所以不再写死，改成「候选表 + 实测 + 落盘缓存」：
+#   - 站点：逐个探 /squery/search_comic，第一个 200 的用；
+#   - 图片：用真实图片 URL 逐个候选主机替换 host 探，第一个 200 且魔数是图片的用。
+# 结果缓存 RESOLVE_TTL（默认 6h）。环境变量可强制覆盖：BZM_HOST / BZM_IMG_HOST。
+SITE_CANDIDATES = [
+    "https://cn.bzmanga.com",
+    "https://www.bzmanga.com",
+    "https://www.baozimh.com",
+    "https://cn.baozimh.com",
+    "https://www.bzmgcn.com",
+    "https://cn.bzmgcn.com",
+    "https://tw.baozimh.com",
+    "https://bzmanga.com",
+    "https://bzmgcn.com",
+]
+IMG_HOST_CANDIDATES = [
+    "https://static-tw.baozimh.com",
+    "https://s1.bzcdn.net",
+    "https://s2.bzcdn.net",
+    "https://s3.bzcdn.net",
+    "https://s4.bzcdn.net",
+    "https://s5.bzcdn.net",
+    "https://static.bzmgcn.com",
+    "https://static-tw.bzmgcn.com",
+]
+COVER_HOST_FALLBACKS = [
+    "https://static-tw.baozimh.com",
+    "https://www.baozimh.com",
+    "https://static.bzmgcn.com",
+]
+RESOLVE_TTL = int(os.environ.get("BZ_RESOLVE_TTL", "21600"))
+FORCE_UPSTREAM = os.environ.get("BZM_HOST", "").rstrip("/")
+FORCE_IMG_HOST = os.environ.get("BZM_IMG_HOST", "").rstrip("/")
+
+_resolve_lock = threading.Lock()
+_resolve_state = {"site": None, "img": None, "ts": 0.0, "img_ts": 0.0}
+
+
+def _resolve_cache_path():
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), "bzmanga-resolve.json")
+
+
+def _load_resolve_cache():
+    import json
+    try:
+        with open(_resolve_cache_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        now = time.time()
+        if data.get("site") and now - float(data.get("ts") or 0) < RESOLVE_TTL:
+            _resolve_state["site"] = data["site"]
+            _resolve_state["ts"] = float(data.get("ts") or 0)
+        if data.get("img") and now - float(data.get("img_ts") or 0) < RESOLVE_TTL:
+            _resolve_state["img"] = data["img"]
+            _resolve_state["img_ts"] = float(data.get("img_ts") or 0)
+    except Exception:
+        pass
+
+
+def _save_resolve_cache():
+    import json
+    try:
+        with open(_resolve_cache_path(), "w", encoding="utf-8") as f:
+            json.dump(_resolve_state, f)
+    except Exception:
+        pass
+
+
+def _probe_head(url, timeout=8, referer=None):
+    """取 URL 前 32 字节；不可用返回 None。"""
+    headers = {"User-Agent": UA}
+    if referer:
+        headers["Referer"] = referer
+    try:
+        r = requests.get(url, headers=headers, timeout=timeout, stream=True)
+        if r.status_code != 200:
+            r.close()
+            return None
+        data = r.raw.read(32, decode_content=True)
+        r.close()
+        return data or b""
+    except Exception:
+        return None
+
+
+def _site_ok(base):
+    """站点可用 = /squery/search_comic 返回 200 且像 JSON。"""
+    try:
+        r = _session.get(base + "/squery/search_comic",
+                         params={"q": "x"}, timeout=8,
+                         headers={"Referer": base + "/search?q=x"})
+        if r.status_code != 200:
+            return False
+        return '"data"' in r.text[:200]
+    except Exception:
+        return False
+
+
+def resolve_site(force=False):
+    """当前可用的站点根（带缓存）。"""
+    if FORCE_UPSTREAM:
+        return FORCE_UPSTREAM
+    now = time.time()
+    with _resolve_lock:
+        if not force and _resolve_state["site"] and now - _resolve_state["ts"] < RESOLVE_TTL:
+            return _resolve_state["site"]
+    for base in [UPSTREAM] + [b for b in SITE_CANDIDATES if b != UPSTREAM]:
+        if _site_ok(base):
+            with _resolve_lock:
+                _resolve_state["site"] = base
+                _resolve_state["ts"] = time.time()
+                _save_resolve_cache()
+            return base
+    return _resolve_state.get("site") or UPSTREAM
+
+
+def _img_host_ok(host, sample_url=None):
+    """图片主机可用 = 能取到一张真实图片（魔数像图片）。"""
+    url = sample_url or (host + "/scomic/__probe__/0/1-x/1.jpg")
+    head = _probe_head(url, timeout=8, referer=UPSTREAM + "/")
+    if not head:
+        return False
+    if head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n" \
+            or head[:4] == b"RIFF" or head[:4] == b"GIF8" or head[:2] == b"BM":
+        return True
+    return False
+
+
+def resolve_img_host(sample_url=None, force=False):
+    """当前可用的图片 CDN 根（带缓存）。
+
+    sample_url 应是一张真实图片 URL（来自章节页 data-src）：逐个候选主机
+    替换 scheme+host，路径保持不变，挑第一个 200 且魔数为图片的主机。
+    """
+    if FORCE_IMG_HOST:
+        return FORCE_IMG_HOST
+    now = time.time()
+    with _resolve_lock:
+        if not force and _resolve_state["img"] and now - _resolve_state["img_ts"] < RESOLVE_TTL:
+            return _resolve_state["img"]
+    path = ""
+    if sample_url:
+        from urllib.parse import urlsplit
+        parts = urlsplit(sample_url)
+        path = parts.path + (("?" + parts.query) if parts.query else "")
+    for host in IMG_HOST_CANDIDATES:
+        probe_url = (host + path) if path else None
+        if _img_host_ok(host, probe_url):
+            with _resolve_lock:
+                _resolve_state["img"] = host
+                _resolve_state["img_ts"] = time.time()
+                _save_resolve_cache()
+            return host
+    return _resolve_state.get("img") or IMG_HOST_CANDIDATES[0]
+
+
+_load_resolve_cache()
+
+
 def upstream_json(url, params=None, referer=None):
     import json
     text = upstream_get(url, params=params, referer=referer)
@@ -153,6 +329,90 @@ def upstream_cover(comic_id):
     return "%s/cover/%s.jpg" % (COVER_HOST, quote(comic_id, safe=""))
 
 
+def _truthy(name):
+    return request.args.get(name, "0").lower() in ("1", "true", "yes", "on")
+
+
+def _legacy_lvgl_major():
+    # 手表端 UA 形如 bandcomic/...：O65M 与 REDMI WATCH 5 用 LVGL v9，其余 v8
+    fields = request.headers.get("User-Agent", "").split("/")
+    product = fields[1].strip().upper() if len(fields) > 1 else ""
+    return 9 if product == "O65M" or product.startswith("REDMI WATCH 5") else 8
+
+
+def _to_lvgl(image, version=8):
+    """PIL Image → LVGL indexed-8 二进制（v8: 4 字节头 + 256*BGRA 调色板 + 索引，
+    v9: 12 字节头 + 调色板 + 索引）。与 bandcomic 手表 imageFile.js 的
+    isLvgl8Bin / isLvgl9Bin 校验口径一致：v8 头 cf=10、w/h ≤ 2047；v9 头 magic 0x19。"""
+    if image.mode == "RGBA":
+        bg = Image.new("RGB", image.size, (255, 255, 255))
+        bg.paste(image, mask=image.split()[-1])
+        image = bg
+    elif image.mode != "RGB":
+        image = image.convert("RGB")
+    indexed = image.quantize(colors=256)
+    w, h = indexed.size
+    if not (1 <= w <= 2047 and 1 <= h <= 2047):
+        raise ServiceError(413, "LVGL 宽高必须为 1–2047")
+    out = io.BytesIO()
+    if version == 9:
+        out.write(struct.pack("<BBHHHHH", 0x19, 10, 0, w, h, w, 0))
+    else:
+        out.write(struct.pack("<I", 10 | (w << 10) | (h << 21)))
+    pal = indexed.getpalette() or []
+    for i in range(256):
+        r, g, b = (pal[i * 3], pal[i * 3 + 1], pal[i * 3 + 2]) if i * 3 + 2 < len(pal) else (0, 0, 0)
+        out.write(bytes((b, g, r, 255)))
+    out.write(indexed.tobytes())
+    return out.getvalue()
+
+
+def render_page_image(data, filename_base="page"):
+    """正文图片统一出口：缩放 → LVGL / PNG / JPEG。
+
+    参数（bandcomic 协议）：width/w（默认 600，上限 2047）、quality/q（默认 50）、
+    ifLVGL + lvgl=8|9、ifPNG。不带任何参数时按原样返回（保持 App 大图预览质量）。
+    """
+    wants_lvgl = _truthy("ifLVGL")
+    wants_png = _truthy("ifPNG")
+    raw_width = request.args.get("width") or request.args.get("w")
+    raw_quality = request.args.get("quality") or request.args.get("q")
+    if not (wants_lvgl or wants_png or raw_width or raw_quality):
+        return Response(data, mimetype=sniff_image_type(data), headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL})
+    if Image is None:
+        raise ServiceError(500, "服务端缺少 Pillow，无法按参数缩放")
+    width = int(raw_width) if (raw_width and raw_width.isdecimal()) else 600
+    quality = int(raw_quality) if (raw_quality and raw_quality.isdecimal()) else 50
+    width = max(1, min(2047, width))
+    quality = max(1, min(100, quality))
+    raw_lvgl = request.args.get("lvgl")
+    if raw_lvgl is None:
+        lvgl_major = _legacy_lvgl_major()
+    elif raw_lvgl in ("8", "9"):
+        lvgl_major = int(raw_lvgl)
+    else:
+        raise ServiceError(400, "lvgl 必须为 8 或 9")
+    with Image.open(io.BytesIO(data)) as im:
+        ow, oh = im.size
+        cap = 2047 if wants_lvgl else 2047
+        ratio = min(1, width / float(ow), cap / float(oh))
+        if ratio < 1:
+            im = im.resize((max(1, int(ow * ratio)), max(1, int(oh * ratio))), Image.Resampling.LANCZOS)
+        if wants_lvgl:
+            body = _to_lvgl(im, lvgl_major)
+            return Response(body, mimetype="application/octet-stream",
+                            headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL,
+                                     "Content-Type": "application/octet-stream"})
+        buf = io.BytesIO()
+        if wants_png:
+            im.convert("RGB").save(buf, "PNG", compress_level=9)
+            return Response(buf.getvalue(), mimetype="image/png",
+                            headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL})
+        im.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
+        return Response(buf.getvalue(), mimetype="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL})
+
+
 def sniff_image_type(data, url=""):
     """按文件魔数判断图片类型。
 
@@ -180,7 +440,9 @@ def sniff_image_type(data, url=""):
     return "image/jpeg"
 
 
-CHAPTER_INDEX = re.compile(r'data-src="(https://s\d*\.bzcdn\.net/[^"]+)"')
+# 2026-12-28：图片主机从 s*.bzcdn.net 换成了 static-tw.baozimh.com（同 /scomic/ 路径）。
+# 所以不再写死域名，只认「任意 https 主机 + /scomic/ 路径」的 data-src。
+CHAPTER_INDEX = re.compile(r'data-src="(https://[a-z0-9.-]+/[^"]*scomic/[^"]+)"')
 
 
 def chapter_index(section, index):
@@ -194,9 +456,10 @@ def chapter_index(section, index):
 
 # ------------------------------------------------------------------ search
 def do_search(keyword):
-    data = upstream_json(UPSTREAM + "/squery/search_comic",
+    base = resolve_site()
+    data = upstream_json(base + "/squery/search_comic",
                          params={"q": keyword},
-                         referer=UPSTREAM + "/search?q=" + quote(keyword, safe=""))
+                         referer=base + "/search?q=" + quote(keyword, safe=""))
     items = data.get("data") or []
     return [x for x in items if isinstance(x, dict) and x.get("comic_id")]
 
@@ -230,14 +493,18 @@ def search(value, page=1):
 
 # ------------------------------------------------------------------ detail
 def fetch_chapters(comic_id):
-    data = upstream_json(UPSTREAM + "/squery/comic_chapters",
+    base = resolve_site()
+    data = upstream_json(base + "/squery/comic_chapters",
                          params={"comic_id": comic_id},
-                         referer=UPSTREAM + "/comic/" + comic_id)
+                         referer=base + "/comic/" + comic_id)
     out = []
     serial = 0
     for sec in data.get("data") or []:
         section = (sec.get("section") or "").strip()
-        for idx, pair in enumerate(sec.get("chapters") or [], start=1):
+        # 上游章节页 URL 是 <section>_<index>.html，index 从 0 起：
+        # 实测 /0_0.html = 第 1 话（标题「1.姐姐1」），/0_1.html = 第 2 话。
+        # 原来用 start=1，整体错位一话，最后一话拼出 0_830.html → 404（日志实锤）。
+        for idx, pair in enumerate(sec.get("chapters") or [], start=0):
             if not isinstance(pair, (list, tuple)) or not pair:
                 continue
             try:
@@ -256,7 +523,7 @@ def fetch_chapters(comic_id):
 
 
 def fetch_detail(comic_id):
-    html = upstream_get(UPSTREAM + "/comic/" + quote(comic_id, safe=""))
+    html = upstream_get(resolve_site() + "/comic/" + quote(comic_id, safe=""))
     meta = parse_meta(html)
     chapters = fetch_chapters(comic_id)
 
@@ -273,7 +540,10 @@ def fetch_detail(comic_id):
         "page_count": 0,
         "views": "",
         "tags": tags,
-        "total_chapters": max(1, len(chapters)),
+        # 不要 max(1, ...)：上游 comic_chapters 对部分漫画返回空数组
+        # （例：yirenzhixiayirenzhixiayuanzhumanhua-michengzi 只有 chapters_tips 提示），
+        # 兜成 1 会让 App 凭空多出一个「第 1 话」，点进去必然 404。
+        "total_chapters": len(chapters),
         "author": clean_text(meta.get("og:novel:author") or ""),
         "description": clean_text(meta.get("description") or meta.get("og:description") or ""),
         "status": clean_text(meta.get("og:novel:status") or ""),
@@ -296,12 +566,43 @@ def comic_info(comic_id):
 
 
 # ------------------------------------------------------------------ chapters
+def _rewrite_img_hosts(urls):
+    """把图片 URL 的 host 换成当前可用的图片 CDN。
+
+    上游页面里写的是 s2.bzcdn.net，但该主机 2026-12-28 已经 TLS 断连；
+    同样的 /scomic/ 路径在 static-tw.baozimh.com 能取到图。
+    用第一张真实 URL 探一次，然后把所有 URL 都改到那个主机上。
+    """
+    if not urls:
+        return urls
+    from urllib.parse import urlsplit, urlunsplit
+    host = resolve_img_host(sample_url=urls[0]).rstrip("/")
+    parts = urlsplit(host)
+    out = []
+    for u in urls:
+        p = urlsplit(u)
+        out.append(urlunsplit((parts.scheme or "https", parts.netloc, p.path, p.query, "")))
+    return out
+
+
 def chapter_page_urls(comic_id, section, index):
-    url = "%s/comic/chapter/%s/%s.html" % (UPSTREAM, quote(comic_id, safe=""),
+    base = resolve_site()
+    url = "%s/comic/chapter/%s/%s.html" % (base, quote(comic_id, safe=""),
                                            chapter_index(section, index))
-    html = upstream_get(url, referer=UPSTREAM + "/comic/" + quote(comic_id, safe=""))
+    html = upstream_get(url, referer=base + "/comic/" + quote(comic_id, safe=""))
     urls = [u.replace("&amp;", "&") for u in CHAPTER_INDEX.findall(html)]
-    return [u for u in urls if "/scomic/" in u]
+    urls = [u for u in urls if "/scomic/" in u]
+    # 章节页会顺带带上别的漫画的图（实测 /0_829.html 只给了一张
+    # meishaonianbangjiashijian-aojianyixi2 的图，还只是「可能引起不适」占位图）。
+    # 图片路径里必带 comic_id，按它过滤，避免把别人的图当成这一话的内容。
+    # 优先挑本章的图；但**不能为此丢图**。
+    # 实测最新话 /0_829.html：整页只嵌一张 data-src，路径却挂在
+    # /scomic/meishaonianbangjiashijian-aojianyixi2/...（上游 CDN 目录串了），
+    # 而 alt 写的是「一人之下 - 789 互生 - 1」——就是这一话第 1 页。
+    # 网页版把它藏在「该图片有可能会引起不适」遮罩下，点 handleShowImg() 就能看。
+    # 所以这里只做「优先」不做「必要」：own 为空时回退全部，否则这一话会被误判无图。
+    own = [u for u in urls if ("/scomic/%s/" % comic_id) in u]
+    return _rewrite_img_hosts(own or urls)
 
 
 def resolve_chapter(comic_id, chapter):
@@ -331,7 +632,8 @@ def chapter_images(comic_id, chapter_no):
     ch = resolve_chapter(cid, chapter_no)
     urls = _pages(cid, ch)
     if not urls:
-        raise ServiceError(502, "上游章节页没有返回图片")
+        # 上游只给占位页（实测最新话 /0_829.html 只有一张别的漫画的不适提示图）
+        raise ServiceError(502, "上游这一话没有可显示的图片（只返回占位/提示页）")
     api = public_url()
     return jsonify(
         title=ch["title"],
@@ -355,10 +657,11 @@ def chapter_page_image(comic_id, chapter_no, page):
     url = urls[page_no - 1]
     data = upstream_get(url,
                         referer="%s/comic/chapter/%s/%s.html" % (
-                            UPSTREAM, quote(cid, safe=""), chapter_index(ch["section"], ch["index"])),
+                            resolve_site(), quote(cid, safe=""), chapter_index(ch["section"], ch["index"])),
                         binary=True)
-    return Response(data, mimetype=sniff_image_type(data, url),
-                    headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL})
+    # 走统一图片出口：手表带 ifLVGL 时要 LVGL 二进制（否则 WebP 直接返给手表会
+    # 报 "图片格式与当前手表不相容"）；App 不带参数则原样返回大图。
+    return render_page_image(data)
 
 
 # ------------------------------------------------------------------ cover
